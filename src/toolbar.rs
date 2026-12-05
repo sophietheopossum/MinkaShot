@@ -121,6 +121,8 @@ pub fn toolbar(shared: Shared, root: NodeRef, tell: Rc<dyn Fn(Told)>, controls: 
     .on_focus_change(give_back)
     .on_click(click(|d| Event::Delay(d as i32 + 1)));
     // On while picking, as the machine says; a click asks it to change.
+    // Tonal: on, it is filled RED with GROUND on it, as what is chosen is;
+    // off, LINE with a TEXT label. Outlined, it would be TEXT when on.
     let picking = {
         let toggle = say(|_| Event::TogglePick);
         Binding::new(move || pick.get(), move |_| toggle())
@@ -128,7 +130,7 @@ pub fn toolbar(shared: Shared, root: NodeRef, tell: Rc<dyn Fn(Told)>, controls: 
     let window = styled_toggle_button(
         "Window",
         picking,
-        ButtonStyle::outlined()
+        ButtonStyle::tonal()
             .size(ButtonSize::ExtraSmall)
             .icon(icons::SELECT_WINDOW),
     )
