@@ -4,11 +4,10 @@
 
 use anti_webui::core::images::Bitmap;
 use anti_webui::shell::LocalTime;
-use std::ffi::OsStr;
-use std::fs::{File, OpenOptions, Permissions};
+use minka_save::Save;
+use std::fs::{File, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::geometry::Crop;
@@ -134,75 +133,21 @@ enum Place {
 /// How many other names [`Place::Beside`] tries.
 const OTHER_NAMES: u32 = 999;
 
-/// Saves through a temporary file, and returns where the shot is.
+/// Saves through a temporary file, and returns where the shot is. The
+/// temporary file beside the path, its mode, the syncs, the rename and its
+/// removal after a step that failed are MinkaDE's one save (the
+/// `minka-save` crate, which MinkaConf saves its settings with as well).
+/// The names a shot may take are this file's: [`put_beside`] is what
+/// renames the temporary file for a default name.
 fn save_atomically(path: &Path, bytes: &[u8], place: Place) -> io::Result<PathBuf> {
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "names no file"))?;
-    // No wider than the file it replaces from the start: whoever opens the
-    // temporary file can read what is written to it later.
-    let mode = match &place {
-        Place::Replace(Some(old)) => old.mode() & 0o777,
-        _ => 0o666,
-    };
-    let (temp, mut file) = create_temp(dir, name, mode).map_err(|e| {
-        // The error names the directory: the path itself was not written.
-        io::Error::new(
-            e.kind(),
-            format!("cannot make a temporary file in {}: {e}", dir.display()),
-        )
-    })?;
-    let saved = (|| -> io::Result<PathBuf> {
-        file.write_all(bytes)?;
-        if let Place::Replace(Some(old)) = &place {
-            // As far as the file system allows: FAT has one mode for all.
-            let _ = file.set_permissions(old.clone());
+    // All of the bytes, or an error: a short write is never renamed.
+    let fill = |file: &mut File| file.write_all(bytes);
+    match place {
+        Place::Replace(old) => {
+            Save::to(path).keeping(old).replace(fill)?;
+            Ok(path.to_owned())
         }
-        // An error the disk only reports on write-back comes here, not at close.
-        file.sync_all()?;
-        drop(file);
-        let placed = match place {
-            Place::Replace(_) => {
-                std::fs::rename(&temp, path)?;
-                path.to_owned()
-            }
-            Place::Beside => put_beside(&temp, path)?,
-        };
-        // The rename itself, on the disk; the file is complete either way.
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok(placed)
-    })();
-    if saved.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    saved
-}
-
-/// A new file beside the path, named so that it is hidden and plainly not
-/// a finished shot: `.<name>.<pid>-<n>.part`, made with `mode` (less the
-/// umask).
-fn create_temp(dir: &Path, name: &OsStr, mode: u32) -> io::Result<(PathBuf, File)> {
-    let name = name.to_string_lossy();
-    let pid = std::process::id();
-    let mut n = 0u32;
-    loop {
-        let temp = dir.join(format!(".{name}.{pid}-{n}.part"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&temp)
-        {
-            Ok(file) => return Ok((temp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
-            Err(e) => return Err(e),
-        }
+        Place::Beside => Save::to(path).place(fill, |temp| put_beside(temp, path)),
     }
 }
 
@@ -280,7 +225,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     /// A directory of its own for one test, removed when it is done.
     struct Scratch(PathBuf);
@@ -412,6 +357,10 @@ mod tests {
         assert_eq!(std::fs::read(&new).unwrap(), b"bytes");
     }
 
+    /// The old file's permissions are handed to the save. It gives them to
+    /// the new file, and makes the temporary file no wider than them from
+    /// the start, which is seen where the temporary file is made
+    /// (minka-save's `the_temporary_file_is_no_wider_than_the_file_it_replaces`).
     #[test]
     fn a_replaced_file_keeps_its_mode() {
         let s = Scratch::new("mode");
@@ -423,15 +372,6 @@ mod tests {
             assert_eq!(mode(&path), m, "{}", path.display());
             assert_eq!(std::fs::read(&path).unwrap(), b"new");
         }
-    }
-
-    /// The bytes never sit in a file that more people may open than the one
-    /// it replaces: the temporary file is made with that file's mode.
-    #[test]
-    fn the_temporary_file_is_no_wider_than_the_file_it_replaces() {
-        let s = Scratch::new("temp-mode");
-        let (temp, _file) = create_temp(&s.0, OsStr::new("shot.png"), 0o600).unwrap();
-        assert_eq!(mode(&temp) & 0o077, 0, "{:o}", mode(&temp));
     }
 
     #[test]
