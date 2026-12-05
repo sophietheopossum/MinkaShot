@@ -38,3 +38,8 @@ serde_json = "1"
 minka-save = { path = "../minka-save" }
 # renameat2(RENAME_NOREPLACE), so a default name never replaces an earlier shot.
 libc = "0.2"
+
+[dev-dependencies]
+# For tests only: MinkaIPC's stand-in compositor (its src/fake.rs), which its own tests and
+# the other apps' use too.
+minka-ipc = { package = "MinkaIPC", path = "../MinkaIPC", features = ["fake"] }

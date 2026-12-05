@@ -3,10 +3,11 @@
 //!
 //! One runs per session: it holds `$XDG_RUNTIME_DIR/minkashot.lock`
 //! (minka-instance), and the commands are request lines on that socket. It
-//! hears Print as the compositor's `ui.minkashot` broadcast. Both come in on
-//! threads of their own, which block and hand what matters to the UI thread
-//! through one inbox; nothing polls. The UI thread steps the state machine
-//! (`state.rs`) and carries out its effects.
+//! hears Print as the compositor's `ui.minkashot` broadcast. The commands
+//! come in on a thread of the daemon's own, which blocks; the broadcast
+//! comes in on MinkaIPC's, as its line arrives. Both hand what matters to
+//! the UI thread through one inbox, and nothing polls. The UI thread steps
+//! the state machine (`state.rs`) and carries out its effects.
 //!
 //! An arm captures every output at once, each on a thread of its own, and
 //! only once the frames are in hand opens a layer over each output that gave
@@ -37,6 +38,9 @@ use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
+use std::io;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -197,7 +201,10 @@ struct Overlay {
 /// What the daemon keeps on the UI thread.
 struct Daemon {
     machine: RefCell<Machine>,
-    ipc: Option<Arc<IpcClient>>,
+    /// The client of the compositor's IPC, set once by the root, after the
+    /// inbox its events are sent through. Empty when there is no session
+    /// socket to name, or MinkaIPC's thread could not be started.
+    ipc: OnceCell<Arc<IpcClient>>,
     connected: Cell<bool>,
     /// What the overlays show the same: the machine's pick mode and delay,
     /// as it last said, and the failure to say.
@@ -219,18 +226,53 @@ struct Daemon {
     overlays: RefCell<Vec<Overlay>>,
 }
 
-/// Runs on the UI thread, inside the shell's root: the inbox and its
-/// threads.
+/// What an event of the compositor's IPC is to the daemon: the message for
+/// the UI thread, or `None` for one it has no use for. The compositor sends
+/// every client every broadcast, and Print is the one this daemon hears.
+/// It runs on MinkaIPC's thread as the event's line arrives, so a Print's
+/// time is when it came.
+fn msg_of(event: IpcEvent) -> Option<Msg> {
+    match event {
+        IpcEvent::Broadcast { event, payload } if event == "ui.minkashot" => {
+            match payload.get("action").and_then(Value::as_str) {
+                Some("interactive") => Some(Msg::Print(SystemTime::now())),
+                _ => {
+                    log(format_args!("ignored ui.minkashot {payload}"));
+                    None
+                }
+            }
+        }
+        IpcEvent::Broadcast { .. } => None,
+        IpcEvent::Connected => Some(Msg::Connected(true)),
+        IpcEvent::Disconnected => Some(Msg::Connected(false)),
+        IpcEvent::Response { id, result } => Some(Msg::Answer { id, result }),
+    }
+}
+
+/// Starts MinkaIPC's thread on `socket` with a sink that gives `send` each
+/// message as its event's line arrives. `send` is the inbox's, which wakes
+/// the UI thread: no thread of the daemon's stands in between, and nothing
+/// polls. MinkaIPC's thread lasts as long as the process.
+fn listen(socket: PathBuf, send: impl Fn(Msg) + Send + 'static) -> io::Result<Arc<IpcClient>> {
+    IpcClient::spawn_to(socket, move |event| {
+        if let Some(msg) = msg_of(event) {
+            send(msg);
+        }
+        ControlFlow::Continue(())
+    })
+}
+
+/// Runs on the UI thread, inside the shell's root: the inbox, MinkaIPC's
+/// thread and the thread of the commands.
 fn root(instance: Instance) {
     // How what the layers show is drawn, as in every Minka app.
     theme::install();
     // The shell's own connection, and the outputs, now rather than at Print.
     anti_webui::shell::outputs();
 
-    let ipc = IpcClient::spawn();
     let daemon = Rc::new(Daemon {
         machine: RefCell::new(Machine::new(Instant::now())),
-        ipc: ipc.as_ref().ok().map(|(client, _)| client.clone()),
+        ipc: OnceCell::new(),
         connected: Cell::new(false),
         shared: Shared {
             pick: signal(false),
@@ -250,34 +292,18 @@ fn root(instance: Instance) {
     let inbox = ui_channel(move |msg: Msg| handler.handle(msg));
     let _ = daemon.inbox.set(inbox.clone());
 
-    match ipc {
-        Ok((_, events)) => {
+    // MinkaIPC's thread is started with the way to the UI thread, so the
+    // client it gives is kept last, here. Nothing is handled in between:
+    // what was sent is only handled once this thread is back in its loop.
+    let listening = IpcClient::socket_path()
+        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR / WAYLAND_DISPLAY not set"))
+        .and_then(|socket| {
             let inbox = inbox.clone();
-            let spawned = std::thread::Builder::new()
-                .name("minkashot-ipc".into())
-                .spawn(move || {
-                    while let Ok(event) = events.recv() {
-                        let msg = match event {
-                            IpcEvent::Broadcast { event, payload } if event == "ui.minkashot" => {
-                                match payload.get("action").and_then(Value::as_str) {
-                                    Some("interactive") => Msg::Print(SystemTime::now()),
-                                    _ => {
-                                        log(format_args!("ignored ui.minkashot {payload}"));
-                                        continue;
-                                    }
-                                }
-                            }
-                            IpcEvent::Broadcast { .. } => continue,
-                            IpcEvent::Connected => Msg::Connected(true),
-                            IpcEvent::Disconnected => Msg::Connected(false),
-                            IpcEvent::Response { id, result } => Msg::Answer { id, result },
-                        };
-                        inbox.send(msg);
-                    }
-                });
-            if let Err(e) = spawned {
-                log(format_args!("cannot listen to the compositor's IPC: {e}"));
-            }
+            listen(socket, move |msg| inbox.send(msg))
+        });
+    match listening {
+        Ok(client) => {
+            let _ = daemon.ipc.set(client);
         }
         Err(e) => log(format_args!("no compositor IPC, so no Print: {e}")),
     }
@@ -471,7 +497,7 @@ impl Daemon {
             Effect::FetchWindows { generation } => {
                 let id = self
                     .ipc
-                    .as_ref()
+                    .get()
                     .and_then(|c| c.request("workspaces.get", json!({})));
                 let Some(id) = id else {
                     log(format_args!(
@@ -961,6 +987,8 @@ fn keyboard_for(active: bool) -> Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minka_ipc::fake::Fake;
+    use std::sync::mpsc;
 
     #[test]
     fn every_overlay_catches_the_pointer() {
@@ -983,5 +1011,57 @@ mod tests {
         let s = stamp(at);
         assert_eq!(s.len(), "12:34:56.007".len(), "{s}");
         assert!(s.ends_with(".007"), "{s}");
+    }
+
+    #[test]
+    fn what_the_compositor_says_reaches_the_inbox_from_minka_ipcs_own_thread() {
+        let fake = Fake::new("shot-daemon", |request| {
+            Some(json!({ "result": { "asked": request["method"] } }))
+        });
+        // The inbox's stand-in: each message `send` was given, and the name
+        // of the thread that gave it.
+        let (tx, rx) = mpsc::channel();
+        let client = listen(fake.socket.clone(), move |msg| {
+            let thread = std::thread::current().name().map(str::to_owned);
+            let _ = tx.send((thread, msg));
+        })
+        .unwrap();
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("a message within ten seconds")
+        };
+
+        // MinkaIPC's thread gives each message itself: no thread of the
+        // daemon's takes it from a queue first.
+        let (thread, msg) = next();
+        assert_eq!(thread.as_deref(), Some("minka-ipc"));
+        assert!(matches!(msg, Msg::Connected(true)));
+
+        // Another app's broadcast and a `ui.minkashot` that is not Print
+        // give nothing: the next message is the Print said after them.
+        fake.broadcast("workspaces.changed", json!({ "workspaces": [] }));
+        fake.broadcast("ui.minkashot", json!({ "action": "cancel" }));
+        fake.broadcast("ui.minkashot", json!({ "action": "interactive" }));
+        let (thread, msg) = next();
+        assert_eq!(thread.as_deref(), Some("minka-ipc"));
+        assert!(matches!(msg, Msg::Print(_)));
+
+        // A reply comes with the id its request was given.
+        let asked = client
+            .request("workspaces.get", json!({}))
+            .expect("connected");
+        let (thread, msg) = next();
+        assert_eq!(thread.as_deref(), Some("minka-ipc"));
+        let Msg::Answer { id, result } = msg else {
+            panic!("the reply was not handed on as an answer");
+        };
+        assert_eq!(id, asked);
+        assert_eq!(result, Ok(json!({ "asked": "workspaces.get" })));
+
+        // And the connection's end.
+        fake.hang_up();
+        let (thread, msg) = next();
+        assert_eq!(thread.as_deref(), Some("minka-ipc"));
+        assert!(matches!(msg, Msg::Connected(false)));
     }
 }
