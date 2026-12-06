@@ -605,8 +605,9 @@ fn place(s: Style, r: &Rect) -> Style {
 mod tests {
     use super::*;
     use crate::state::MAX_DELAY;
+    use anti_webui::app::headless::{first_layout, press_key};
     use anti_webui::core::Ui;
-    use anti_webui::core::event::{KeyEvent, Modifiers, WindowEvent};
+    use anti_webui::core::event::{Modifiers, WindowEvent};
     use anti_webui::core::geometry::{PointF, Scale, SizeI};
     use anti_webui::core::prelude::NodeRef;
     use serde_json::json;
@@ -747,12 +748,8 @@ mod tests {
                 };
                 view_with(frozen, shared, out, tell, controls)
             });
-            ui.handle_event(WindowEvent::Resized {
-                size: SizeI::new(size.0 as i32, size.1 as i32),
-                scale: Scale::from_f64(scale),
-            });
-            ui.handle_event(WindowEvent::Focused(true));
-            ui.update();
+            let physical = SizeI::new(size.0 as i32, size.1 as i32);
+            first_layout(&mut ui, physical, Scale::from_f64(scale));
             Open {
                 ui,
                 scale,
@@ -810,16 +807,7 @@ mod tests {
         }
 
         fn key(&mut self, key: NamedKey) {
-            for pressed in [true, false] {
-                self.ui.handle_event(WindowEvent::Key(KeyEvent {
-                    key: Key::Named(key),
-                    text: None,
-                    modifiers: Modifiers::default(),
-                    pressed,
-                    repeat: false,
-                }));
-            }
-            self.ui.update();
+            press_key(&mut self.ui, key);
         }
 
         fn events(&self) -> Vec<Event> {
