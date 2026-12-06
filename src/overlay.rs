@@ -1403,7 +1403,7 @@ mod tests {
         drive: impl FnOnce(&mut Driver),
     ) -> Vec<u8> {
         let size = ((logical.0 * scale) as u32, (logical.1 * scale) as u32);
-        anti_webui::app::headless::render_driven_rgba(
+        anti_webui::app::headless::render_settled_rgba(
             size.0,
             size.1,
             scale,
