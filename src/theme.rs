@@ -2,7 +2,6 @@
 //! MinkaShot's own tokens, the capture overlay's extras.
 
 use anti_webui::prelude::Color;
-use anti_webui_md3e::{Density, set_density};
 pub use proustite::*;
 
 /// Over the frozen frame outside the region: `ground` at 0.64.
@@ -24,6 +23,5 @@ pub fn pick_fill() -> Color {
 /// compact sizes, and both widget sets in Proustite. Call before the first
 /// view.
 pub fn install() {
-    set_density(Density::Compact);
-    proustite::install();
+    proustite::install_compact();
 }
