@@ -225,34 +225,12 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minka_ipc::fake::Scratch;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     /// A directory of its own for one test, removed when it is done.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("minkashot-test-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn names(&self) -> Vec<String> {
-            let mut names: Vec<String> = std::fs::read_dir(&self.0)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn scratch(name: &str) -> Scratch {
+        Scratch::new("minkashot-test", name)
     }
 
     #[test]
@@ -342,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_given_path_gets_the_bytes_and_replaces_a_file() {
-        let s = Scratch::new("given");
+        let s = scratch("given");
         let path = s.0.join("shot.png");
         std::fs::write(&path, b"old").unwrap();
         let old = std::fs::metadata(&path).unwrap().ino();
@@ -363,7 +341,7 @@ mod tests {
     /// (minka-save's `the_temporary_file_is_no_wider_than_the_file_it_replaces`).
     #[test]
     fn a_replaced_file_keeps_its_mode() {
-        let s = Scratch::new("mode");
+        let s = scratch("mode");
         for m in [0o600, 0o640, 0o444] {
             let path = s.0.join(format!("shot-{m:o}.png"));
             std::fs::write(&path, b"old").unwrap();
@@ -376,7 +354,7 @@ mod tests {
 
     #[test]
     fn a_link_stays_a_link_and_its_file_gets_the_bytes() {
-        let s = Scratch::new("link");
+        let s = scratch("link");
         std::fs::create_dir(s.0.join("shots")).unwrap();
         let real = s.0.join("shots/a.png");
         std::fs::write(&real, b"old").unwrap();
@@ -414,7 +392,7 @@ mod tests {
     #[test]
     fn a_descriptor_of_a_named_file_is_saved_beside_it() {
         use std::os::fd::AsRawFd;
-        let s = Scratch::new("fd-named");
+        let s = scratch("fd-named");
         let path = s.0.join("out.png");
         let open = File::create(&path).unwrap();
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
@@ -427,7 +405,7 @@ mod tests {
     /// the PNG down a pipe after all.
     #[test]
     fn a_path_that_is_not_a_file_is_refused() {
-        let s = Scratch::new("not-a-file");
+        let s = scratch("not-a-file");
         let fifo = s.0.join("fifo");
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: a NUL-terminated path that lives through the call.
@@ -449,7 +427,7 @@ mod tests {
 
     #[test]
     fn the_default_directory_is_made_and_a_second_shot_goes_beside_the_first() {
-        let s = Scratch::new("default");
+        let s = scratch("default");
         let dir = s.0.join("Pictures/Screenshots");
         let target = Target::Default {
             dir: dir.clone(),
@@ -467,7 +445,7 @@ mod tests {
 
     #[test]
     fn a_failed_save_leaves_nothing_behind() {
-        let s = Scratch::new("failed");
+        let s = scratch("failed");
         // Renaming a file over a directory that holds something fails, after
         // the bytes went to the temporary file.
         let path = s.0.join("taken");
