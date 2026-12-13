@@ -15,8 +15,7 @@ use crate::geometry::Crop;
 /// Where shots go when no path is given, as the QML had it:
 /// `~/Pictures/Screenshots`.
 pub fn default_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join("Pictures/Screenshots"))
+    Some(minka_dirs::home()?.join("Pictures/Screenshots"))
 }
 
 /// `minkashot-yyyyMMdd-hhmmss.png`, the QML's name, at `time`.

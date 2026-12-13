@@ -19,6 +19,8 @@ doctest = false
 [dependencies]
 # MinkaDE's log line (minka-note/, at the top of the checkout): one write(2) each.
 minka-note = { path = "../minka-note" }
+# Where the home directory is, for the folder shots go to (src/save.rs).
+minka-dirs = { path = "../minka-dirs" }
 # The toolkit is MinkaDE's AntiWebUI submodule. "wayland-shell" brings the
 # outputs and the shm capture of them (and implies "wayland"); the PNG encoder
 # is anti_webui::app::headless.
